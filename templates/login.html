@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Staff Login{% endblock %}
+{% block content %}
+<div class="login-bg py-5"><div class="login-card mx-auto">
+ <div class="brand-mark large">S</div><div class="eyebrow text-accent mt-3">STAFF ACCESS</div><h1 class="section-title">Welcome back.</h1><p class="text-muted mb-4">Sign in to manage restaurant operations.</p>
+ <form method="post">{{ csrf_field() }}
+  <label class="form-label">Username</label><input class="form-control mb-3" name="username" required autocomplete="username" placeholder="Enter username">
+  <label class="form-label">Password</label><input class="form-control mb-4" name="password" type="password" required autocomplete="current-password" placeholder="Enter password">
+  <button class="btn btn-primary w-100 py-3">Sign in →</button>
+ </form>
+ <div class="demo-credentials mt-4"><strong>Demo login</strong><br>Username: <code>admin</code><br>Password: <code>admin123</code><br><small>Change this password before any public deployment.</small></div>
+</div></div>
+{% endblock %}

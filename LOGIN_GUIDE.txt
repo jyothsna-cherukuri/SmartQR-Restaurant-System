@@ -1,0 +1,27 @@
+SMARTQR ACCOUNT GUIDE
+=====================
+
+Customer
+- Register: /customer/register
+- Login: /customer/login
+- Customer accounts do not need an invitation code.
+
+Staff
+- Register: /staff/register
+- Login: /staff/login
+- Staff registration requires STAFF_REGISTRATION_CODE from your private .env file. Only the restaurant owner/manager should share this code with approved staff.
+
+Manager
+- Register: /manager/register
+- Login: /manager/login
+- Manager registration requires MANAGER_SETUP_CODE from your private .env file.
+
+Required fields are marked with a red *. Email syntax and mail-domain DNS are checked at registration. This is not mailbox ownership verification; add OTP/email-link verification before public production deployment.
+
+
+PAYMENT PROCESS
+1. Customer finishes dining and clicks Request Bill.
+2. Customer selects Hand Cash or UPI (Restaurant QR).
+3. The restaurant's printed UPI QR is kept offline and is NOT uploaded to or displayed on this website.
+4. Staff physically collects cash or verifies the UPI credit in the restaurant's bank/UPI app.
+5. Staff clicks the matching confirmation button. Only then does the website mark the bill PAID.

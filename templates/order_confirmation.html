@@ -1,0 +1,97 @@
+{% extends 'base.html' %}
+{% block title %}Order #{{ order.id }}{% endblock %}
+{% block content %}
+<div class="container py-5">
+  <div class="confirmation-card mx-auto">
+    <div class="success-icon">✓</div><div class="eyebrow text-accent">ORDER TRACKING</div>
+    <h1 class="section-title">Order #{{ order.id }}</h1>
+    <p class="text-muted">Track your order here. You can add dishes or cancel while the order is waiting for confirmation or confirmed but not yet being prepared.</p>
+    <div class="order-meta"><span>Table #{{ order.table_number }}</span><span>{{ order.created_at }}</span></div>
+    <div class="status-note mt-3">Live status: <strong id="liveStatus">{{ order.status }}</strong></div>
+    <div class="order-summary mt-4" id="orderLines">
+      {% for line in lines %}<div class="d-flex justify-content-between align-items-center gap-2 py-2 border-bottom order-line" data-line-id="{{ line.id }}"><span>{{ line.item_name }} <small class="text-muted">× {{ line.quantity }}</small></span><span class="d-flex align-items-center gap-2"><strong>₹{{ '%.2f'|format(line.unit_price*line.quantity) }}</strong>{% if order.status in ['Pending Confirmation','Confirmed'] %}<button class="btn btn-sm btn-outline-danger remove-order-item" type="button" data-line-id="{{ line.id }}" aria-label="Remove {{ line.item_name }}">Remove</button>{% endif %}</span></div>{% endfor %}
+      <hr><div class="d-flex justify-content-between fs-5"><strong>Order total</strong><strong id="orderTotal">₹{{ '%.2f'|format(order.total) }}</strong></div>
+    </div>
+    {% if order.status in ['Pending Confirmation','Confirmed'] %}
+    <div class="form-panel mt-4 text-start" id="orderActions">
+      <h5>Add another dish</h5><p class="small text-muted">Choose a dish and press Add dish. To cancel only one dish, use its Remove button above. Other dishes will remain in your order.</p>
+      <label class="form-label" for="addDish">Available dishes</label>
+      <select id="addDish" class="form-select"><option value="">Choose a dish</option>{% for item in menu_items %}<option value="{{ item.id }}">{{ item.name }} — ₹{{ '%.2f'|format(item.price) }}</option>{% endfor %}</select>
+      <button class="btn btn-outline-primary mt-2 w-100" type="button" id="addDishButton">Add dish to this order</button>
+      <div id="actionMessage" class="small mt-2" role="status" aria-live="polite"></div>
+      <button class="btn btn-outline-danger w-100 mt-3" type="button" id="cancelOrderButton">Cancel order</button>
+    </div>
+    {% else %}<div class="alert alert-secondary mt-4">This order is {{ order.status }}. Changes are locked. Please contact staff if you need assistance.</div>{% endif %}
+    <a href="{{ url_for('customer_orders') }}" class="btn btn-primary w-100 mt-4">View my orders</a>
+    <a href="{{ url_for('table_bill',table=order.table_number) }}" class="btn btn-outline-dark w-100 mt-2">View table's combined bill</a>
+    <a href="{{ url_for('menu',table=order.table_number) }}" class="btn btn-link mt-2">Back to menu</a>
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(() => {
+  const orderId = {{ order.id|tojson }};
+  const addButton = document.getElementById('addDishButton');
+  const cancelButton = document.getElementById('cancelOrderButton');
+  const message = document.getElementById('actionMessage');
+  const setMessage = (text, good=false) => { if(message){ message.textContent=text; message.className='small mt-2 '+(good?'text-success':'text-danger'); } };
+  if(addButton){
+    addButton.addEventListener('click', async () => {
+      const select=document.getElementById('addDish');
+      const itemId=Number(select.value);
+      if(!itemId){setMessage('Please select a dish first.');return;}
+      addButton.disabled=true; addButton.textContent='Adding…';
+      try{
+        const response=await fetch(`/customer/order/${orderId}/add-item`,{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'XMLHttpRequest'},body:JSON.stringify({item_id:itemId,quantity:1})});
+        const result=await response.json();
+        if(!response.ok || !result.success){setMessage(result.message||'Could not add this dish.');return;}
+        setMessage(result.message+' Order total updated.',true);
+        window.setTimeout(()=>window.location.reload(),650);
+      }catch(error){setMessage('Network error. Please check that the Flask server is running and try again.');}
+      finally{addButton.disabled=false;addButton.textContent='Add dish to this order';}
+    });
+  }
+  document.querySelectorAll('.remove-order-item').forEach(button => {
+    button.addEventListener('click', async () => {
+      const lineId = Number(button.dataset.lineId);
+      if (!lineId || !window.confirm('Remove only this dish from your order?')) return;
+      button.disabled = true; button.textContent = 'Removing…';
+      try {
+        const response = await fetch(`/customer/order/${orderId}/cancel-item/${lineId}`, {
+          method: 'POST', headers: {'X-Requested-With': 'XMLHttpRequest'}
+        });
+        const result = await response.json();
+        if (!response.ok || !result.success) {
+          setMessage(result.message || 'Could not remove this dish.');
+          button.disabled = false; button.textContent = 'Remove'; return;
+        }
+        setMessage(result.message, true);
+        window.setTimeout(() => window.location.reload(), 500);
+      } catch (error) {
+        setMessage('Network error. Please try again.');
+        button.disabled = false; button.textContent = 'Remove';
+      }
+    });
+  });
+  if(cancelButton){
+    cancelButton.addEventListener('click', async () => {
+      if(!window.confirm('Are you sure you want to cancel this order?')) return;
+      cancelButton.disabled=true; cancelButton.textContent='Cancelling…';
+      try{
+        const response=await fetch(`/customer/order/${orderId}/cancel`,{method:'POST',headers:{'X-Requested-With':'XMLHttpRequest'}});
+        const result=await response.json();
+        if(!response.ok || !result.success){setMessage(result.message||'This order cannot be cancelled now.');cancelButton.disabled=false;cancelButton.textContent='Cancel order';return;}
+        setMessage(result.message||'Order cancelled.',true);
+        window.setTimeout(()=>window.location.reload(),500);
+      }catch(error){setMessage('Network error. Please check your connection and try again.');cancelButton.disabled=false;cancelButton.textContent='Cancel order';}
+    });
+  }
+  async function refreshStatus(){
+    try{const response=await fetch(`/customer/order/${orderId}/status`);if(!response.ok)return;const data=await response.json();const status=document.getElementById('liveStatus');if(status && status.textContent!==data.status){window.location.reload();}}
+    catch(error){}
+  }
+  window.setInterval(refreshStatus,5000);
+})();
+</script>
+{% endblock %}
