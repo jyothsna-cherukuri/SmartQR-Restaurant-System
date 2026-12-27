@@ -1,6 +1,6 @@
-import os, io, sqlite3, hmac, secrets, re, hashlib
+import os, io, sqlite3, hmac, secrets, re, hashlib, smtplib
 from datetime import datetime, timedelta
-import resend
+from email.message import EmailMessage
 from functools import wraps
 import qrcode
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, send_file, abort
@@ -19,47 +19,49 @@ os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 _secret=os.environ.get('SECRET_KEY','').strip() or secrets.token_hex(32)
 app=Flask(__name__); app.config.update(SECRET_KEY=_secret,DATABASE=DB_PATH,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE','0')=='1',MAX_CONTENT_LENGTH=2*1024*1024)
 def send_password_reset_email(recipient_email, reset_link):
-    """Send a password-reset email through the Resend API."""
-    api_key = os.getenv('RESEND_API_KEY', '').strip()
-    sender = os.getenv('RESEND_FROM_EMAIL', '').strip()
+    msg = EmailMessage()
 
-    if not api_key or not sender:
-        app.logger.error(
-            'Password reset email not sent: RESEND_API_KEY or '
-            'RESEND_FROM_EMAIL is missing.'
-        )
-        return False
+    msg["Subject"] = "SmartQR - Password Reset"
+    msg["From"] = os.getenv("MAIL_DEFAULT_SENDER")
+    msg["To"] = recipient_email
+
+    msg.set_content(f"""
+Hello,
+
+We received a request to reset your SmartQR account password.
+
+Click the link below to reset your password:
+
+{reset_link}
+
+This link is valid for 30 minutes and can only be used once.
+
+If you did not request this password reset, please ignore this email.
+
+Regards,
+SmartQR Restaurant System
+""")
 
     try:
-        resend.api_key = api_key
-        resend.Emails.send({
-            'from': sender,
-            'to': [recipient_email],
-            'subject': 'SmartQR - Password Reset',
-            'html': (
-                '<p>Hello,</p>'
-                '<p>We received a request to reset your SmartQR account password.</p>'
-                f'<p><a href=\"{reset_link}\">Reset your password</a></p>'
-                '<p>This link is valid for 30 minutes and can only be used once.</p>'
-                '<p>If you did not request this password reset, please ignore this email.</p>'
-                '<p>Regards,<br>SmartQR Restaurant System</p>'
-            ),
-            'text': (
-                'Hello,\n\n'
-                'We received a request to reset your SmartQR account password.\n\n'
-                f'Reset your password using this link: {reset_link}\n\n'
-                'This link is valid for 30 minutes and can only be used once.\n\n'
-                'If you did not request this password reset, please ignore this email.\n\n'
-                'Regards,\nSmartQR Restaurant System'
-            ),
-        })
-        app.logger.info('Password reset email accepted by Resend.')
+        with smtplib.SMTP(
+            os.getenv("MAIL_SERVER"),
+            int(os.getenv("MAIL_PORT", 587))
+        ) as server:
+
+            server.starttls()
+
+            server.login(
+                os.getenv("MAIL_USERNAME"),
+                os.getenv("MAIL_PASSWORD")
+            )
+
+            server.send_message(msg)
+
         return True
 
-    except Exception:
-        app.logger.exception('Password reset email failed through Resend.')
+    except Exception as e:
+        print("Password reset email error:", e)
         return False
-
 def create_password_reset_token(role, email):
     email = (email or '').strip().lower()
 
@@ -80,7 +82,10 @@ def create_password_reset_token(role, email):
             return False
 
         if not user or not user['email']:
+            print(f"PASSWORD RESET: Account not found for role={role}", flush=True)
             return False
+
+        print(f"PASSWORD RESET: Account found for role={role}", flush=True)
 
         token = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(token.encode()).hexdigest()
@@ -113,12 +118,15 @@ def create_password_reset_token(role, email):
         f"{url_for('reset_password', token=token)}"
     )
 
-    return send_password_reset_email(user['email'], reset_link)
+    email_sent = send_password_reset_email(user['email'], reset_link)
+    print(f"PASSWORD RESET: Email send result={email_sent}", flush=True)
+    return email_sent
 def handle_forgot_password(role):
     if request.method == 'POST':
         email = request.form.get('email', '').strip().lower()
 
-        create_password_reset_token(role, email)
+        reset_result = create_password_reset_token(role, email)
+        print(f"PASSWORD RESET: Route completed for role={role}; result={reset_result}", flush=True)
 
         flash(
             'If an account exists with that email, '
