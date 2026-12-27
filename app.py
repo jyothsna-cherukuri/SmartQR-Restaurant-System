@@ -57,7 +57,10 @@ SmartQR Restaurant System
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            # Resend's Cloudflare protection blocks urllib's default User-Agent (403/1010).
+            "User-Agent": "SmartQR-Restaurant-System/1.0"
         },
         method="POST"
     )
