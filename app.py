@@ -1,5 +1,6 @@
-import os, io, sqlite3, hmac, secrets, re
-from datetime import datetime
+import os, io, sqlite3, hmac, secrets, re, hashlib, smtplib
+from datetime import datetime, timedelta
+from email.message import EmailMessage
 from functools import wraps
 import qrcode
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, send_file, abort
@@ -17,6 +18,192 @@ DB_PATH=os.environ.get('DATABASE_PATH', os.path.join(BASE_DIR,'smartqr.db'))
 os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 _secret=os.environ.get('SECRET_KEY','').strip() or secrets.token_hex(32)
 app=Flask(__name__); app.config.update(SECRET_KEY=_secret,DATABASE=DB_PATH,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE','0')=='1',MAX_CONTENT_LENGTH=2*1024*1024)
+def send_password_reset_email(recipient_email, reset_link):
+    msg = EmailMessage()
+
+    msg["Subject"] = "SmartQR - Password Reset"
+    msg["From"] = os.getenv("MAIL_DEFAULT_SENDER")
+    msg["To"] = recipient_email
+
+    msg.set_content(f"""
+Hello,
+
+We received a request to reset your SmartQR account password.
+
+Click the link below to reset your password:
+
+{reset_link}
+
+This link is valid for 30 minutes and can only be used once.
+
+If you did not request this password reset, please ignore this email.
+
+Regards,
+SmartQR Restaurant System
+""")
+
+    try:
+        with smtplib.SMTP(
+            os.getenv("MAIL_SERVER"),
+            int(os.getenv("MAIL_PORT", 587))
+        ) as server:
+
+            server.starttls()
+
+            server.login(
+                os.getenv("MAIL_USERNAME"),
+                os.getenv("MAIL_PASSWORD")
+            )
+
+            server.send_message(msg)
+
+        return True
+
+    except Exception as e:
+        print("Password reset email error:", e)
+        return False
+def create_password_reset_token(role, email):
+    email = (email or '').strip().lower()
+
+    with db_conn() as db:
+        if role == 'customer':
+            user = db.execute(
+                'SELECT id, email FROM customers WHERE lower(email)=?',
+                (email,)
+            ).fetchone()
+
+        elif role in ('Staff', 'Manager'):
+            user = db.execute(
+                'SELECT id, email FROM staff WHERE lower(email)=? AND role=?',
+                (email, role)
+            ).fetchone()
+
+        else:
+            return False
+
+        if not user or not user['email']:
+            return False
+
+        token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+
+        now = datetime.utcnow()
+        expires_at = (now + timedelta(minutes=30)).isoformat()
+
+        # Invalidate older unused reset links for this account.
+        db.execute(
+            '''UPDATE password_reset_tokens
+               SET used_at=?
+               WHERE role=? AND user_id=? AND used_at IS NULL''',
+            (now.isoformat(), role, user['id'])
+        )
+
+        db.execute(
+            '''INSERT INTO password_reset_tokens
+               (role, user_id, token_hash, expires_at, created_at)
+               VALUES (?, ?, ?, ?, ?)''',
+            (role, user['id'], token_hash, expires_at, now.isoformat())
+        )
+
+        public_base_url = os.getenv(
+        'PUBLIC_BASE_URL',
+        'https://smartqr-restaurant-system-b6q1.onrender.com'
+    ).rstrip('/')
+
+    reset_link = (
+        f"{public_base_url}"
+        f"{url_for('reset_password', token=token)}"
+    )
+
+    return send_password_reset_email(user['email'], reset_link)
+def handle_forgot_password(role):
+    if request.method == 'POST':
+        email = request.form.get('email', '').strip().lower()
+
+        create_password_reset_token(role, email)
+
+        flash(
+            'If an account exists with that email, '
+            'a password reset link will be sent.',
+            'success'
+        )
+
+        return redirect(url_for(request.endpoint))
+
+    return render_template('forgot_password.html', role=role)
+
+
+@app.route('/customer/forgot-password', methods=['GET', 'POST'])
+def customer_forgot_password():
+    return handle_forgot_password('customer')
+
+
+@app.route('/staff/forgot-password', methods=['GET', 'POST'])
+def staff_forgot_password():
+    return handle_forgot_password('Staff')
+
+
+@app.route('/manager/forgot-password', methods=['GET', 'POST'])
+def manager_forgot_password():
+    return handle_forgot_password('Manager')
+@app.route('/reset-password/<token>', methods=['GET', 'POST'])
+def reset_password(token):
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    now = datetime.utcnow().isoformat()
+
+    with db_conn() as db:
+        reset_data = db.execute(
+            '''SELECT * FROM password_reset_tokens
+               WHERE token_hash = ?
+               AND used_at IS NULL
+               AND expires_at > ?''',
+            (token_hash, now)
+        ).fetchone()
+
+        if not reset_data:
+            flash('This password reset link is invalid or expired.', 'danger')
+            return redirect(url_for('customer_login'))
+
+        if request.method == 'POST':
+            password = request.form.get('password', '')
+            confirm_password = request.form.get('confirm_password', '')
+
+            if len(password) < 8:
+                flash('Password must contain at least 8 characters.', 'danger')
+                return render_template('reset_password.html')
+
+            if password != confirm_password:
+                flash('Passwords do not match.', 'danger')
+                return render_template('reset_password.html')
+
+            new_hash = generate_password_hash(password)
+
+            if reset_data['role'] == 'customer':
+                db.execute(
+                    'UPDATE customers SET password_hash=? WHERE id=?',
+                    (new_hash, reset_data['user_id'])
+                )
+            else:
+                db.execute(
+                    'UPDATE staff SET password_hash=? WHERE id=? AND role=?',
+                    (new_hash, reset_data['user_id'], reset_data['role'])
+                )
+
+            db.execute(
+                'UPDATE password_reset_tokens SET used_at=? WHERE id=?',
+                (now, reset_data['id'])
+            )
+
+            flash('Password reset successful. Please login.', 'success')
+
+            if reset_data['role'] == 'customer':
+                return redirect(url_for('customer_login'))
+            elif reset_data['role'] == 'Staff':
+                return redirect(url_for('staff_login'))
+            else:
+                return redirect(url_for('manager_login'))
+
+    return render_template('reset_password.html')
 STATUSES=['Pending Confirmation','Confirmed','Preparing','Ready','Served','Cancelled']
 
 # Session-bound CSRF protection for every state-changing request.
@@ -88,6 +275,15 @@ def init_db():
         db.executescript('''
         CREATE TABLE IF NOT EXISTS staff(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, full_name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'Staff', email TEXT);
         CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, phone TEXT DEFAULT '', password_hash TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS password_reset_tokens(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    role TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    created_at TEXT NOT NULL
+);
         CREATE TABLE IF NOT EXISTS menu_items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT DEFAULT '', category TEXT NOT NULL DEFAULT 'Main Course', price REAL NOT NULL CHECK(price>=0), image_url TEXT DEFAULT '', available INTEGER NOT NULL DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS table_sessions(id INTEGER PRIMARY KEY, table_number INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'OPEN', opened_at TEXT NOT NULL, closed_at TEXT DEFAULT NULL);
         CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, customer_id INTEGER REFERENCES customers(id), table_number INTEGER NOT NULL, customer_name TEXT NOT NULL, notes TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'Pending Confirmation', total REAL NOT NULL, created_at TEXT NOT NULL, session_id INTEGER REFERENCES table_sessions(id));
