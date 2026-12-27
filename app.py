@@ -1,6 +1,6 @@
-import os, io, sqlite3, hmac, secrets, re, hashlib, smtplib
+import os, io, sqlite3, hmac, secrets, re, hashlib
 from datetime import datetime, timedelta
-from email.message import EmailMessage
+import resend
 from functools import wraps
 import qrcode
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, send_file, abort
@@ -19,49 +19,47 @@ os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 _secret=os.environ.get('SECRET_KEY','').strip() or secrets.token_hex(32)
 app=Flask(__name__); app.config.update(SECRET_KEY=_secret,DATABASE=DB_PATH,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE','0')=='1',MAX_CONTENT_LENGTH=2*1024*1024)
 def send_password_reset_email(recipient_email, reset_link):
-    msg = EmailMessage()
+    """Send a password-reset email through the Resend API."""
+    api_key = os.getenv('RESEND_API_KEY', '').strip()
+    sender = os.getenv('RESEND_FROM_EMAIL', '').strip()
 
-    msg["Subject"] = "SmartQR - Password Reset"
-    msg["From"] = os.getenv("MAIL_DEFAULT_SENDER")
-    msg["To"] = recipient_email
-
-    msg.set_content(f"""
-Hello,
-
-We received a request to reset your SmartQR account password.
-
-Click the link below to reset your password:
-
-{reset_link}
-
-This link is valid for 30 minutes and can only be used once.
-
-If you did not request this password reset, please ignore this email.
-
-Regards,
-SmartQR Restaurant System
-""")
+    if not api_key or not sender:
+        app.logger.error(
+            'Password reset email not sent: RESEND_API_KEY or '
+            'RESEND_FROM_EMAIL is missing.'
+        )
+        return False
 
     try:
-        with smtplib.SMTP(
-            os.getenv("MAIL_SERVER"),
-            int(os.getenv("MAIL_PORT", 587))
-        ) as server:
-
-            server.starttls()
-
-            server.login(
-                os.getenv("MAIL_USERNAME"),
-                os.getenv("MAIL_PASSWORD")
-            )
-
-            server.send_message(msg)
-
+        resend.api_key = api_key
+        resend.Emails.send({
+            'from': sender,
+            'to': [recipient_email],
+            'subject': 'SmartQR - Password Reset',
+            'html': (
+                '<p>Hello,</p>'
+                '<p>We received a request to reset your SmartQR account password.</p>'
+                f'<p><a href=\"{reset_link}\">Reset your password</a></p>'
+                '<p>This link is valid for 30 minutes and can only be used once.</p>'
+                '<p>If you did not request this password reset, please ignore this email.</p>'
+                '<p>Regards,<br>SmartQR Restaurant System</p>'
+            ),
+            'text': (
+                'Hello,\n\n'
+                'We received a request to reset your SmartQR account password.\n\n'
+                f'Reset your password using this link: {reset_link}\n\n'
+                'This link is valid for 30 minutes and can only be used once.\n\n'
+                'If you did not request this password reset, please ignore this email.\n\n'
+                'Regards,\nSmartQR Restaurant System'
+            ),
+        })
+        app.logger.info('Password reset email accepted by Resend.')
         return True
 
-    except Exception as e:
-        print("Password reset email error:", e)
+    except Exception:
+        app.logger.exception('Password reset email failed through Resend.')
         return False
+
 def create_password_reset_token(role, email):
     email = (email or '').strip().lower()
 
