@@ -1,6 +1,7 @@
-import os, io, sqlite3, hmac, secrets, re, hashlib, smtplib
+import os, io, sqlite3, hmac, secrets, re, hashlib, json
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 from datetime import datetime, timedelta
-from email.message import EmailMessage
 from functools import wraps
 import qrcode
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, send_file, abort
@@ -19,14 +20,18 @@ os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 _secret=os.environ.get('SECRET_KEY','').strip() or secrets.token_hex(32)
 app=Flask(__name__); app.config.update(SECRET_KEY=_secret,DATABASE=DB_PATH,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE','0')=='1',MAX_CONTENT_LENGTH=2*1024*1024)
 def send_password_reset_email(recipient_email, reset_link):
-    msg = EmailMessage()
+    """Send password-reset email through Resend's HTTPS API (not SMTP)."""
+    api_key = os.getenv("RESEND_API_KEY", "").strip()
+    from_email = os.getenv("RESEND_FROM_EMAIL", "").strip()
 
-    msg["Subject"] = "SmartQR - Password Reset"
-    msg["From"] = os.getenv("MAIL_DEFAULT_SENDER")
-    msg["To"] = recipient_email
+    if not api_key:
+        print("PASSWORD RESET EMAIL ERROR: RESEND_API_KEY is not configured.", flush=True)
+        return False
+    if not from_email:
+        print("PASSWORD RESET EMAIL ERROR: RESEND_FROM_EMAIL is not configured.", flush=True)
+        return False
 
-    msg.set_content(f"""
-Hello,
+    text_body = f"""Hello,
 
 We received a request to reset your SmartQR account password.
 
@@ -40,28 +45,43 @@ If you did not request this password reset, please ignore this email.
 
 Regards,
 SmartQR Restaurant System
-""")
+"""
+    payload = {
+        "from": from_email,
+        "to": [recipient_email],
+        "subject": "SmartQR - Password Reset",
+        "text": text_body
+    }
+    req = Request(
+        "https://api.resend.com/emails",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json"
+        },
+        method="POST"
+    )
 
     try:
-        with smtplib.SMTP(
-            os.getenv("MAIL_SERVER"),
-            int(os.getenv("MAIL_PORT", 587))
-        ) as server:
-
-            server.starttls()
-
-            server.login(
-                os.getenv("MAIL_USERNAME"),
-                os.getenv("MAIL_PASSWORD")
-            )
-
-            server.send_message(msg)
-
-        return True
-
-    except Exception as e:
-        print("Password reset email error:", e)
+        with urlopen(req, timeout=15) as response:
+            response.read()
+            if 200 <= response.status < 300:
+                print("PASSWORD RESET EMAIL: Resend accepted the email.", flush=True)
+                return True
+            print(f"PASSWORD RESET EMAIL ERROR: Resend returned HTTP {response.status}.", flush=True)
+            return False
+    except HTTPError as e:
+        error_body = e.read().decode("utf-8", errors="replace")
+        print(f"PASSWORD RESET EMAIL ERROR: Resend HTTP {e.code}: {error_body[:500]}", flush=True)
         return False
+    except (URLError, TimeoutError, OSError) as e:
+        print(f"PASSWORD RESET EMAIL ERROR: Resend connection failed: {type(e).__name__}", flush=True)
+        return False
+    except Exception as e:
+        print(f"PASSWORD RESET EMAIL ERROR: {type(e).__name__}: {e}", flush=True)
+        return False
+
+
 def create_password_reset_token(role, email):
     email = (email or '').strip().lower()
 
