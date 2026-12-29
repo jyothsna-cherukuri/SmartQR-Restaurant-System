@@ -1,7 +1,12 @@
-import os, io, sqlite3, hmac, secrets, re, hashlib, json
-from urllib.request import Request, urlopen
-from urllib.error import HTTPError, URLError
+import os, io, sqlite3, hmac, secrets, re, hashlib, base64
 from datetime import datetime, timedelta
+from email.message import EmailMessage
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
+from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
+import httplib2
+from google_auth_httplib2 import AuthorizedHttp
 from functools import wraps
 import qrcode
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify, send_file, abort
@@ -20,18 +25,27 @@ os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 _secret=os.environ.get('SECRET_KEY','').strip() or secrets.token_hex(32)
 app=Flask(__name__); app.config.update(SECRET_KEY=_secret,DATABASE=DB_PATH,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE','0')=='1',MAX_CONTENT_LENGTH=2*1024*1024)
 def send_password_reset_email(recipient_email, reset_link):
-    """Send password-reset email through Resend's HTTPS API (not SMTP)."""
-    api_key = os.getenv("RESEND_API_KEY", "").strip()
-    from_email = os.getenv("RESEND_FROM_EMAIL", "").strip()
-
-    if not api_key:
-        print("PASSWORD RESET EMAIL ERROR: RESEND_API_KEY is not configured.", flush=True)
+    """Send a password-reset email through the Gmail API using environment variables."""
+    required = (
+        "GMAIL_CLIENT_ID",
+        "GMAIL_CLIENT_SECRET",
+        "GMAIL_REFRESH_TOKEN",
+        "GMAIL_SENDER_EMAIL",
+    )
+    missing = [name for name in required if not os.getenv(name, "").strip()]
+    if missing:
+        print(
+            "Password reset email not sent: missing Gmail configuration:",
+            ", ".join(missing),
+            flush=True,
+        )
         return False
-    if not from_email:
-        print("PASSWORD RESET EMAIL ERROR: RESEND_FROM_EMAIL is not configured.", flush=True)
-        return False
 
-    text_body = f"""Hello,
+    msg = EmailMessage()
+    msg["Subject"] = "SmartQR - Password Reset"
+    msg["From"] = os.environ["GMAIL_SENDER_EMAIL"].strip()
+    msg["To"] = recipient_email
+    msg.set_content(f"""Hello,
 
 We received a request to reset your SmartQR account password.
 
@@ -45,47 +59,42 @@ If you did not request this password reset, please ignore this email.
 
 Regards,
 SmartQR Restaurant System
-"""
-    payload = {
-        "from": from_email,
-        "to": [recipient_email],
-        "subject": "SmartQR - Password Reset",
-        "text": text_body
-    }
-    req = Request(
-        "https://api.resend.com/emails",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            # Resend's Cloudflare protection blocks urllib's default User-Agent (403/1010).
-            "User-Agent": "SmartQR-Restaurant-System/1.0"
-        },
-        method="POST"
-    )
+""")
 
     try:
-        with urlopen(req, timeout=15) as response:
-            response.read()
-            if 200 <= response.status < 300:
-                print("PASSWORD RESET EMAIL: Resend accepted the email.", flush=True)
-                return True
-            print(f"PASSWORD RESET EMAIL ERROR: Resend returned HTTP {response.status}.", flush=True)
-            return False
-    except HTTPError as e:
-        error_body = e.read().decode("utf-8", errors="replace")
-        print(f"PASSWORD RESET EMAIL ERROR: Resend HTTP {e.code}: {error_body[:500]}", flush=True)
-        return False
-    except (URLError, TimeoutError, OSError) as e:
-        print(f"PASSWORD RESET EMAIL ERROR: Resend connection failed: {type(e).__name__}", flush=True)
-        return False
-    except Exception as e:
-        print(f"PASSWORD RESET EMAIL ERROR: {type(e).__name__}: {e}", flush=True)
-        return False
+        credentials = Credentials(
+            token=None,
+            refresh_token=os.environ["GMAIL_REFRESH_TOKEN"].strip(),
+            token_uri=os.getenv(
+                "GMAIL_TOKEN_URI", "https://oauth2.googleapis.com/token"
+            ),
+            client_id=os.environ["GMAIL_CLIENT_ID"].strip(),
+            client_secret=os.environ["GMAIL_CLIENT_SECRET"].strip(),
+            scopes=["https://www.googleapis.com/auth/gmail.send"],
+        )
+        credentials.refresh(Request())
 
+        # Bound the HTTP request so an email-provider delay does not hang a worker indefinitely.
+        http = AuthorizedHttp(credentials, http=httplib2.Http(timeout=20))
+        service = build("gmail", "v1", http=http, cache_discovery=False)
+        raw_message = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+        service.users().messages().send(
+            userId="me",
+            body={"raw": raw_message},
+        ).execute()
+        return True
+
+    except HttpError as exc:
+        status = getattr(getattr(exc, "resp", None), "status", "unknown")
+        print(f"Password reset Gmail API error: HTTP {status}", flush=True)
+        return False
+    except Exception as exc:
+        # Do not print credentials, refresh tokens, or the reset link to application logs.
+        print("Password reset Gmail API error:", type(exc).__name__, flush=True)
+        return False
 
 def create_password_reset_token(role, email):
+    print("DEBUG: create_password_reset_token CALLED")
     email = (email or '').strip().lower()
 
     with db_conn() as db:
@@ -135,6 +144,7 @@ def create_password_reset_token(role, email):
         'PUBLIC_BASE_URL',
         'https://smartqr-restaurant-system-b6q1.onrender.com'
     ).rstrip('/')
+        print("DEBUG - RESET BASE URL:", public_base_url)
 
     reset_link = (
         f"{public_base_url}"

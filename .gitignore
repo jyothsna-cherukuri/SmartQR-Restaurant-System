@@ -17,3 +17,7 @@ smartqr.db-wal
 cloudflared.exe*
 .DS_Store
 Thumbs.db
+credentials.json
+token.json
+*.log
+.pytest_cache/
